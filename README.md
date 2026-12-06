@@ -57,6 +57,10 @@ cd cachyos-tv
 - `MIRACAST_NAME`: Override the advertised sink name (default: `CachyOS TV`).
 - `MIRACAST_IFACE`: Override the auto-detected Wi-Fi interface (e.g., `wlan0`).
 
+## Helpers
+
+- `./helpers/fix-mohjon-controller.sh`: Installs a udev rule (`/etc/udev/rules.d/99-mohjon-storm-xpad-e2b7-122c.rules`) binding the Mohjon Storm / Jie Li Xbox 360 (`0xe2b7:0x122c`) XInput interface (`ff/5d/01`) to the kernel `xpad` driver so Steam detects it automatically. Accepts optional `--vid <hex> --pid <hex>` overrides.
+
 ## Logs & Troubleshooting
 
 Logs are reset at the start of each run:
