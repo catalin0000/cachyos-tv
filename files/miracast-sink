@@ -96,13 +96,23 @@ detect_wayland_display() {
         printf '%s\n' "$WAYLAND_DISPLAY"
         return 0
     fi
-    for sock in "$rt"/gamescope-* "$rt"/wayland-*; do
+    for sock in "$rt"/wayland-*; do
         if [ -S "$sock" ]; then
             basename "$sock"
             return 0
         fi
     done
-    printf '%s\n' "${WAYLAND_DISPLAY:-}"
+    return 1
+}
+
+is_gamescope_session() {
+    local rt=$1 sock
+    [ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" ] && return 0
+    [ "${XDG_CURRENT_DESKTOP:-}" = "gamescope" ] && return 0
+    for sock in "$rt"/gamescope-*; do
+        [ -S "$sock" ] && return 0
+    done
+    return 1
 }
 
 detect_xauthority() {
@@ -129,18 +139,25 @@ patch_miracle_gst() {
         dec="vah264dec"
     fi
 
+    local sink="autovideosink sync=false"
+    if [ "${MIRACAST_VIDEO_SINK:-}" = "wayland" ]; then
+        sink="waylandsink fullscreen=true sync=false"
+    elif command -v gst-inspect-1.0 >/dev/null 2>&1 && gst-inspect-1.0 glimagesink >/dev/null 2>&1; then
+        sink="glimagesink sync=false"
+    fi
+
     # Skip rewriting if already patched with our current pipeline marker.
-    if grep -q "# miracast-sink-v3:${dec}" "$gst_script" 2>/dev/null; then
+    if grep -q "# miracast-sink-v4:${dec}:${sink%% *}" "$gst_script" 2>/dev/null; then
         return 0
     fi
 
-    log "Patching $gst_script for low-latency fullscreen playback ($dec)..."
+    log "Patching $gst_script for low-latency playback ($dec -> ${sink%% *})..."
     local tmp_gst
     tmp_gst=$(mktemp)
     cat >"$tmp_gst" <<EOF
 #!/bin/bash
-# miracast-sink-v3:${dec}
-exec 2>/tmp/miracast-gst.log
+# miracast-sink-v4:${dec}:${sink%% *}
+exec >/tmp/miracast-gst.log 2>&1
 
 DEBUG='0'
 AUDIO='0'
@@ -169,19 +186,15 @@ RUN+="udpsrc port=\${PORT} caps=\"application/x-rtp,media=video\" ! rtpjitterbuf
 RUN+="! queue max-size-buffers=0 max-size-time=0 ! h264parse ! ${dec} ! videoconvert ! "
 [ "\$SCALE" = '1' ] && RUN+="videoscale method=1 ! video/x-raw,width=\${WIDTH},height=\${HEIGHT} ! "
 
-if [ -n "\${WAYLAND_DISPLAY:-}" ]; then
-  RUN+="waylandsink fullscreen=true sync=false "
-else
-  RUN+="autovideosink sync=false "
-fi
+RUN+="${sink} "
 
 if [ "\$AUDIO" = '1' ]; then
   RUN+="demuxer. ! queue max-size-buffers=0 max-size-time=0 ! aacparse ! avdec_aac ! audioconvert ! audioresample ! autoaudiosink sync=false "
 fi
 
-echo "running: \$RUN" >&2
+echo "running: \$RUN"
 if [ "\$(id -u)" -eq 0 ] && [ -n "\${MIRACAST_UID:-}" ] && [ -n "\${MIRACAST_GID:-}" ]; then
-  exec /usr/bin/setpriv --reuid="\$MIRACAST_UID" --regid="\$MIRACAST_GID" --init-groups \
+  exec /usr/bin/setpriv --reuid="\$MIRACAST_UID" --regid="\$MIRACAST_GID" --init-groups \\
     env "HOME=\${MIRACAST_HOME:-/root}" \${RUN}
 else
   exec \${RUN}
@@ -360,15 +373,33 @@ fi
 
 # ------------------------------------------------------------- sink + viewer
 WL_RUNTIME="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-WL_DISPLAY="$(detect_wayland_display "$WL_RUNTIME")"
-WL_SESSION="${XDG_SESSION_TYPE:-wayland}"
+WL_DISPLAY=""
+X_DISPLAY="${DISPLAY:-}"
+if is_gamescope_session "$WL_RUNTIME"; then
+    # Gamescope lacks wl_subcompositor (waylandsink fails) and tracks game windows on XWayland.
+    export MIRACAST_VIDEO_SINK="glx"
+    WL_SESSION="x11"
+    if [ -z "$X_DISPLAY" ]; then
+        [ -S /tmp/.X11-unix/X1 ] && X_DISPLAY=":1" || X_DISPLAY=":0"
+    fi
+else
+    WL_DISPLAY="$(detect_wayland_display "$WL_RUNTIME" || true)"
+    if [ -n "$WL_DISPLAY" ]; then
+        export MIRACAST_VIDEO_SINK="wayland"
+        WL_SESSION="wayland"
+    else
+        export MIRACAST_VIDEO_SINK="glx"
+        WL_SESSION="${XDG_SESSION_TYPE:-x11}"
+    fi
+fi
+
 XAUTH_FILE="$(detect_xauthority "$WL_RUNTIME" || true)"
 DBUS_ADDR="${DBUS_SESSION_BUS_ADDRESS:-}"
 if [ -z "$DBUS_ADDR" ] || [ "$DBUS_ADDR" = "unix:path=/run/pressure-vessel/bus" ]; then
     [ -S "$WL_RUNTIME/bus" ] && DBUS_ADDR="unix:path=$WL_RUNTIME/bus"
 fi
 
-log "Viewer env: WAYLAND_DISPLAY=${WL_DISPLAY:-<none>} DISPLAY=${DISPLAY:-<none>} XDG_RUNTIME_DIR=$WL_RUNTIME"
+log "Viewer env: sink=$MIRACAST_VIDEO_SINK WAYLAND_DISPLAY=${WL_DISPLAY:-<none>} DISPLAY=${X_DISPLAY:-<none>} XDG_RUNTIME_DIR=$WL_RUNTIME"
 
 patch_miracle_gst
 
@@ -379,8 +410,11 @@ ENV_ARGS=(
     "MIRACAST_GID=$(id -g)"
     "MIRACAST_HOME=$HOME"
 )
+if [ "$MIRACAST_VIDEO_SINK" = "glx" ]; then
+    ENV_ARGS+=("GST_GL_WINDOW=x11")
+fi
 [ -n "$WL_DISPLAY" ] && ENV_ARGS+=("WAYLAND_DISPLAY=$WL_DISPLAY")
-[ -n "${DISPLAY:-}" ] && ENV_ARGS+=("DISPLAY=$DISPLAY")
+[ -n "$X_DISPLAY" ] && ENV_ARGS+=("DISPLAY=$X_DISPLAY")
 [ -n "$XAUTH_FILE" ] && ENV_ARGS+=("XAUTHORITY=$XAUTH_FILE")
 [ -n "$DBUS_ADDR" ] && ENV_ARGS+=("DBUS_SESSION_BUS_ADDRESS=$DBUS_ADDR")
 [ -n "${PULSE_SERVER:-}" ] && ENV_ARGS+=("PULSE_SERVER=$PULSE_SERVER")
