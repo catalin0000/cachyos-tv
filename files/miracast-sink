@@ -4,14 +4,14 @@
 # with a single command, restoring NetworkManager Wi-Fi on exit.
 #
 # Designed to work both from a terminal and as a Non-Steam Game in Steam
-# Gaming Mode (Gamescope / CachyOS Handheld):
+# Gaming Mode / Big Picture (Gamescope or KDE Plasma Wayland):
 #   - Auto-detects the Wi-Fi interface (override with MIRACAST_IFACE).
 #   - Drops Wi-Fi for the duration of the cast by default for fast (~2s)
 #     startup and stable P2P streaming, then reconnects on exit.
 #     (Pass --keepalive to attempt concurrent STA+P2P internet instead.)
-#   - Patches /usr/bin/miracle-gst for low-latency fullscreen playback
-#     (tsdemux latency=0, rtpjitterbuffer latency=15, vah264dec if available,
-#     waylandsink fullscreen=true sync=false).
+#   - Patches /usr/bin/miracle-gst for low-latency fullscreen playback and
+#     drops privileges back to the desktop user via setpriv so Wayland, X11,
+#     and PipeWire/PulseAudio work cleanly when launched from Steam.
 #   - Auto-exits once a cast session disconnects (pass --stay to keep listening).
 #
 set -u
@@ -90,6 +90,36 @@ supports_sta_p2p() {
     '
 }
 
+detect_wayland_display() {
+    local rt=$1 sock
+    if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -S "$rt/$WAYLAND_DISPLAY" ]; then
+        printf '%s\n' "$WAYLAND_DISPLAY"
+        return 0
+    fi
+    for sock in "$rt"/gamescope-* "$rt"/wayland-*; do
+        if [ -S "$sock" ]; then
+            basename "$sock"
+            return 0
+        fi
+    done
+    printf '%s\n' "${WAYLAND_DISPLAY:-}"
+}
+
+detect_xauthority() {
+    local rt=$1 f
+    if [ -n "${XAUTHORITY:-}" ] && [ -r "$XAUTHORITY" ]; then
+        printf '%s\n' "$XAUTHORITY"
+        return 0
+    fi
+    for f in "$rt"/xauth_* "$HOME/.Xauthority"; do
+        if [ -r "$f" ]; then
+            printf '%s\n' "$f"
+            return 0
+        fi
+    done
+    return 1
+}
+
 patch_miracle_gst() {
     local gst_script=/usr/bin/miracle-gst
     [ -f "$gst_script" ] || return 0
@@ -100,7 +130,7 @@ patch_miracle_gst() {
     fi
 
     # Skip rewriting if already patched with our current pipeline marker.
-    if grep -q "# miracast-sink-v2:${dec}" "$gst_script" 2>/dev/null; then
+    if grep -q "# miracast-sink-v3:${dec}" "$gst_script" 2>/dev/null; then
         return 0
     fi
 
@@ -109,7 +139,7 @@ patch_miracle_gst() {
     tmp_gst=$(mktemp)
     cat >"$tmp_gst" <<EOF
 #!/bin/bash
-# miracast-sink-v2:${dec}
+# miracast-sink-v3:${dec}
 exec 2>/tmp/miracast-gst.log
 
 DEBUG='0'
@@ -150,7 +180,12 @@ if [ "\$AUDIO" = '1' ]; then
 fi
 
 echo "running: \$RUN" >&2
-exec \${RUN}
+if [ "\$(id -u)" -eq 0 ] && [ -n "\${MIRACAST_UID:-}" ] && [ -n "\${MIRACAST_GID:-}" ]; then
+  exec /usr/bin/setpriv --reuid="\$MIRACAST_UID" --regid="\$MIRACAST_GID" --init-groups \
+    env "HOME=\${MIRACAST_HOME:-/root}" \${RUN}
+else
+  exec \${RUN}
+fi
 EOF
     sudo -n install -m 0755 -o root -g root "$tmp_gst" "$gst_script" \
         || log "WARNING: could not patch $gst_script"
@@ -212,7 +247,7 @@ cleanup() {
 # ---------------------------------------------------------------- preflight
 trap cleanup EXIT INT TERM
 
-for _cmd in miracle-wifid miracle-sinkctl wpa_cli dhcpcd nmcli iw script; do
+for _cmd in miracle-wifid miracle-sinkctl wpa_cli dhcpcd nmcli iw script setpriv; do
     command -v "$_cmd" >/dev/null 2>&1 || die "missing binary: $_cmd"
 done
 
@@ -324,9 +359,15 @@ if [ "$TRY_KEEPALIVE" = 1 ] && [ -n "$SSID" ]; then
 fi
 
 # ------------------------------------------------------------- sink + viewer
-WL_DISPLAY="${WAYLAND_DISPLAY:-}"
 WL_RUNTIME="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+WL_DISPLAY="$(detect_wayland_display "$WL_RUNTIME")"
 WL_SESSION="${XDG_SESSION_TYPE:-wayland}"
+XAUTH_FILE="$(detect_xauthority "$WL_RUNTIME" || true)"
+DBUS_ADDR="${DBUS_SESSION_BUS_ADDRESS:-}"
+if [ -z "$DBUS_ADDR" ] || [ "$DBUS_ADDR" = "unix:path=/run/pressure-vessel/bus" ]; then
+    [ -S "$WL_RUNTIME/bus" ] && DBUS_ADDR="unix:path=$WL_RUNTIME/bus"
+fi
+
 log "Viewer env: WAYLAND_DISPLAY=${WL_DISPLAY:-<none>} DISPLAY=${DISPLAY:-<none>} XDG_RUNTIME_DIR=$WL_RUNTIME"
 
 patch_miracle_gst
@@ -334,10 +375,14 @@ patch_miracle_gst
 ENV_ARGS=(
     "XDG_RUNTIME_DIR=$WL_RUNTIME"
     "XDG_SESSION_TYPE=$WL_SESSION"
+    "MIRACAST_UID=$(id -u)"
+    "MIRACAST_GID=$(id -g)"
+    "MIRACAST_HOME=$HOME"
 )
 [ -n "$WL_DISPLAY" ] && ENV_ARGS+=("WAYLAND_DISPLAY=$WL_DISPLAY")
 [ -n "${DISPLAY:-}" ] && ENV_ARGS+=("DISPLAY=$DISPLAY")
-[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && ENV_ARGS+=("DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS")
+[ -n "$XAUTH_FILE" ] && ENV_ARGS+=("XAUTHORITY=$XAUTH_FILE")
+[ -n "$DBUS_ADDR" ] && ENV_ARGS+=("DBUS_SESSION_BUS_ADDRESS=$DBUS_ADDR")
 [ -n "${PULSE_SERVER:-}" ] && ENV_ARGS+=("PULSE_SERVER=$PULSE_SERVER")
 
 log "Starting miracle-sinkctl..."
@@ -384,14 +429,14 @@ else
                 log "Phone connected — streaming fullscreen."
             fi
         else
-            if grep -qE 'no longer running on peer|\[DISCONNECT\] Peer:' "$SCTL_LOG" 2>/dev/null; then
+            if grep -qE 'NOTICE: SINK disconnected|no longer running on peer|\[DISCONNECT\] Peer:' "$SCTL_LOG" 2>/dev/null; then
                 log "Cast disconnected — exiting sink."
                 break
             fi
             if ! pgrep -f 'gst-launch-1\.0.*rtpmp2tdepay' >/dev/null 2>&1; then
                 # Brief grace check in case gst-launch-1.0 hasn't spawned yet right after peer connect.
                 sleep 1
-                if grep -qE 'no longer running on peer|\[DISCONNECT\] Peer:' "$SCTL_LOG" 2>/dev/null \
+                if grep -qE 'NOTICE: SINK disconnected|no longer running on peer|\[DISCONNECT\] Peer:' "$SCTL_LOG" 2>/dev/null \
                     || ! pgrep -f 'gst-launch-1\.0.*rtpmp2tdepay' >/dev/null 2>&1; then
                     if grep -q 'NOTICE: SINK connected' "$SCTL_LOG" 2>/dev/null; then
                         log "Viewer closed — exiting sink."
