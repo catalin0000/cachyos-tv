@@ -1,0 +1,331 @@
+#!/usr/bin/env bash
+#
+# miracast-sink — turn this PC into a Miracast sink (Android → this screen)
+# with a single command, restoring NetworkManager Wi-Fi on exit.
+#
+# Designed to work both from a terminal and as a Non-Steam Game in Steam
+# Gaming Mode (Gamescope / CachyOS Handheld):
+#   - Auto-detects the Wi-Fi interface (override with MIRACAST_IFACE).
+#   - Attempts concurrent STA+P2P internet keep-alive if the Wi-Fi driver
+#     advertises it; otherwise drops Wi-Fi for the duration of the cast and
+#     reconnects automatically on exit.
+#   - Auto-exits once a cast session disconnects (pass --stay to keep listening).
+#
+set -u
+
+STAY_OPEN=0
+for arg in "$@"; do
+    case "$arg" in
+        --stay) STAY_OPEN=1 ;;
+        -h|--help)
+            printf 'Usage: %s [--stay]\n' "$0"
+            printf '  --stay   Keep listening after a phone disconnects (default: exit on disconnect)\n'
+            exit 0
+            ;;
+        *)
+            printf '[miracast-sink] ERROR: unknown argument: %s\n' "$arg" >&2
+            exit 2
+            ;;
+    esac
+done
+
+CTRL_DIR=/run/miracle/wifi
+FRIENDLY_NAME="${MIRACAST_NAME:-CachyOS TV}"
+WIFID_LOG=/tmp/miracast-wifid.log
+SCTL_LOG=/tmp/miracast-sinkctl.log
+FIFO=/tmp/miracast-sink.fifo
+
+WIFID_PID=""
+SCTL_BG_PID=""
+DHCP_STARTED=0
+FLIPPED=0
+CONN=""
+
+log() { printf '[miracast-sink] %s\n' "$*"; }
+die() { log "ERROR: $*"; exit 1; }
+
+wait_for() { # wait_for <seconds> <command-string>
+    local n=$1 cond=$2 i
+    for ((i = 0; i < n; i++)); do
+        eval "$cond" 2>/dev/null && return 0
+        sleep 1
+    done
+    return 1
+}
+
+internet_ok() {
+    ping -c1 -W2 1.1.1.1 >/dev/null 2>&1 && return 0
+    getent hosts archlinux.org >/dev/null 2>&1 && return 0
+    return 1
+}
+
+detect_iface() {
+    local dev
+    dev=$(nmcli -t -f DEVICE,TYPE,STATE device 2>/dev/null \
+        | awk -F: '$2 == "wifi" && $3 == "connected" {print $1; exit}')
+    if [ -z "$dev" ]; then
+        dev=$(nmcli -t -f DEVICE,TYPE device 2>/dev/null \
+            | awk -F: '$2 == "wifi" {print $1; exit}')
+    fi
+    printf '%s\n' "$dev"
+}
+
+supports_sta_p2p() {
+    local phy
+    phy=$(cat "/sys/class/net/$IFACE/phy80211/name" 2>/dev/null) || return 1
+    iw phy "$phy" info 2>/dev/null | awk '
+        /valid interface combinations:/ { in_combo = 1; next }
+        in_combo && /^[^ \t]/ { in_combo = 0 }
+        in_combo && /managed/ && /P2P/ { found = 1 }
+        END { exit (found ? 0 : 1) }
+    '
+}
+
+cleanup() {
+    local rc=$?
+    trap - EXIT INT TERM
+    log "Shutting down sink and restoring network..."
+
+    # 1. Close sinkctl's stdin (EOF asks it to quit), then kill root-owned processes.
+    exec 3>&- 2>/dev/null
+    sudo -n pkill -f 'miracle[-]sinkctl' 2>/dev/null
+    pkill -f 'tee /tmp/miracast[-]sinkctl' 2>/dev/null
+    sleep 1
+
+    # 2. Release the keep-alive DHCP lease (removes our resolvconf slot).
+    if [ "$DHCP_STARTED" = 1 ]; then
+        sudo -n dhcpcd -k "$IFACE" >/dev/null 2>&1
+    fi
+
+    # 3. Stop wifid; it takes its wpa_supplicant child down with it.
+    if [ -n "$WIFID_PID" ]; then
+        sudo -n kill "$WIFID_PID" 2>/dev/null
+    fi
+    sudo -n pkill -x miracle-wifid 2>/dev/null
+    sudo -n pkill -f "$CTRL_DIR" 2>/dev/null
+    rm -f "$FIFO"
+
+    # 4. Restore the wpa_supplicant systemd service (stopped before wifid).
+    log "Restarting wpa_supplicant service..."
+    sudo -n systemctl start wpa_supplicant 2>/dev/null
+
+    # 5. Give the device back to NetworkManager and reconnect Wi-Fi.
+    if [ "$FLIPPED" = 1 ]; then
+        sudo -n nmcli device set "$IFACE" managed yes >/dev/null 2>&1
+        log "Waiting for NetworkManager to reconnect $IFACE..."
+        if ! wait_for 12 "nmcli -t -f DEVICE,STATE device | grep -qx '$IFACE:connected'"; then
+            if [ -n "$CONN" ]; then
+                sudo -n nmcli connection up "$CONN" >/dev/null 2>&1
+            else
+                sudo -n nmcli device connect "$IFACE" >/dev/null 2>&1
+            fi
+            wait_for 15 "nmcli -t -f DEVICE,STATE device | grep -qx '$IFACE:connected'"
+        fi
+        wait_for 10 "ip route show | grep -q '^default'"
+        if internet_ok; then
+            log "Internet: RESTORED"
+        else
+            log "WARNING: Wi-Fi restored ($IFACE) but internet check failed"
+        fi
+    fi
+    log "Done."
+    exit "$rc"
+}
+
+# ---------------------------------------------------------------- preflight
+trap cleanup EXIT INT TERM
+
+for _cmd in miracle-wifid miracle-sinkctl wpa_cli dhcpcd nmcli iw script; do
+    command -v "$_cmd" >/dev/null 2>&1 || die "missing binary: $_cmd"
+done
+
+sudo -n true 2>/dev/null || die "passwordless sudo is required (sudo -n failed)"
+
+IFACE="${MIRACAST_IFACE:-$(detect_iface)}"
+[ -n "$IFACE" ] || die "no Wi-Fi interface found (set MIRACAST_IFACE explicitly)"
+log "Using Wi-Fi interface: $IFACE"
+
+# Clear cross-owned leftovers in sticky /tmp before redirecting as current user.
+sudo -n rm -f "$WIFID_LOG" "$SCTL_LOG" /tmp/miracast-keepalive.log "$FIFO"
+
+pgrep -x miracle-wifid >/dev/null && die "miracle-wifid already running"
+sudo -n test -S "$CTRL_DIR/$IFACE" && die "stale miracle socket at $CTRL_DIR/$IFACE"
+
+# Capture home Wi-Fi credentials BEFORE handover (needed for keep-alive & reconnect).
+CONN=$(nmcli -t -f NAME,DEVICE,TYPE connection show --active 2>/dev/null \
+    | awk -F: -v d="$IFACE" '$2 == d && $3 == "802-11-wireless" {print $1; exit}')
+
+SSID=""; KEYMGMT=""; PSK=""
+if [ -n "$CONN" ]; then
+    SSID=$(sudo -n nmcli -s -g 802-11-wireless.ssid connection show "$CONN" 2>/dev/null || true)
+    KEYMGMT=$(sudo -n nmcli -s -g 802-11-wireless-security.key-mgmt connection show "$CONN" 2>/dev/null || true)
+    PSK=$(sudo -n nmcli -s -g 802-11-wireless-security.psk connection show "$CONN" 2>/dev/null || true)
+    log "Saved active Wi-Fi: [$CONN] ssid=[$SSID] key-mgmt=[$KEYMGMT]"
+else
+    log "No active Wi-Fi connection on $IFACE — casting will work offline."
+fi
+
+# ------------------------------------------------- hand the radio to wifid
+log "Flagging $IFACE as unmanaged (NetworkManager service stays running)..."
+sudo -n nmcli device set "$IFACE" managed no || die "nmcli managed no failed"
+FLIPPED=1
+wait_for 6 "! nmcli -t -f DEVICE,STATE device | grep -qx '$IFACE:connected'" \
+    || log "warning: device still shows connected after handover window"
+
+log "Stopping wpa_supplicant service (miracle-wifid spawns its own instance)..."
+sudo -n systemctl stop wpa_supplicant 2>/dev/null
+
+log "Starting miracle-wifid (log: $WIFID_LOG)..."
+sudo -n miracle-wifid -i "$IFACE" --log-time --log-level info >"$WIFID_LOG" 2>&1 &
+WIFID_PID=$!
+wait_for 8 "sudo -n test -S '$CTRL_DIR/$IFACE'" || die "wifid did not create its control socket (see $WIFID_LOG)"
+log "wifid up (pid $WIFID_PID), control socket ready."
+
+# ------------------------------------------------------- STA keep-alive
+# Attempt STA+P2P concurrency when supported; if unsupported or it fails,
+# continue casting offline and let cleanup() reconnect Wi-Fi on disconnect.
+KEEPALIVE=0
+if [ -n "$SSID" ]; then
+    if supports_sta_p2p; then
+        W() {
+            local out
+            out=$(sudo -n wpa_cli -p "$CTRL_DIR" -i "$IFACE" "$@" 2>&1)
+            printf '%s => %s\n' "$*" "${out//$'\n'/ ; }" >>/tmp/miracast-keepalive.log
+            printf '%s\n' "$out"
+        }
+        : >/tmp/miracast-keepalive.log
+
+        if wait_for 5 "W status | grep -q wpa_state="; then
+            N=$(W add_network | tail -1)
+            if [[ "$N" =~ ^[0-9]+$ ]]; then
+                W set_network "$N" ssid "\"$SSID\"" >/dev/null
+                case "$KEYMGMT" in
+                    none)
+                        W set_network "$N" key_mgmt NONE >/dev/null
+                        W set_network "$N" auth_alg open >/dev/null
+                        ;;
+                    sae)
+                        W set_network "$N" key_mgmt SAE >/dev/null
+                        ;;
+                    owe)
+                        W set_network "$N" key_mgmt OWE >/dev/null
+                        ;;
+                    ""|*)
+                        W set_network "$N" key_mgmt WPA-PSK >/dev/null
+                        W set_network "$N" ieee80211w 1 >/dev/null
+                        ;;
+                esac
+                if [ -n "$PSK" ]; then
+                    if [[ "$PSK" =~ ^[0-9a-fA-F]{64}$ ]]; then
+                        W set_network "$N" psk "$PSK" >/dev/null
+                    else
+                        W set_network "$N" psk "\"$PSK\"" >/dev/null
+                    fi
+                fi
+                W set_network "$N" priority 10 >/dev/null
+                W enable_network "$N" >/dev/null
+
+                if wait_for 20 "W status | grep -q 'wpa_state=COMPLETED'"; then
+                    log "STA association to [$SSID]: OK — starting dhcpcd"
+                    sudo -n dhcpcd "$IFACE" >/dev/null 2>&1
+                    DHCP_STARTED=1
+                    if wait_for 15 "ip route show | grep -q '^default'" && internet_ok; then
+                        KEEPALIVE=1
+                        log "Internet during cast: UP (STA+P2P concurrent)"
+                    else
+                        log "WARNING: keep-alive DHCP/route failed — continuing offline until exit"
+                        sudo -n dhcpcd -k "$IFACE" >/dev/null 2>&1
+                        DHCP_STARTED=0
+                        W remove_network "$N" >/dev/null
+                    fi
+                else
+                    log "WARNING: STA+P2P association failed — continuing offline until exit"
+                    W remove_network "$N" >/dev/null
+                fi
+            else
+                log "WARNING: could not allocate network block — continuing offline"
+            fi
+        else
+            log "WARNING: supplicant not responding — continuing offline"
+        fi
+    else
+        log "Wi-Fi chipset ($IFACE) does not advertise STA+P2P concurrency — dropping internet during cast (will reconnect on exit)."
+    fi
+fi
+
+# ------------------------------------------------------------- sink + viewer
+WL_DISPLAY="${WAYLAND_DISPLAY:-}"
+WL_RUNTIME="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+WL_SESSION="${XDG_SESSION_TYPE:-wayland}"
+log "Viewer env: WAYLAND_DISPLAY=${WL_DISPLAY:-<none>} DISPLAY=${DISPLAY:-<none>} XDG_RUNTIME_DIR=$WL_RUNTIME"
+
+# Force waylandsink fullscreen under Wayland/Gamescope when autovideosink is present.
+if [ -n "$WL_DISPLAY" ] && grep -q 'autovideosink' /usr/bin/miracle-gst 2>/dev/null; then
+    log "Patching /usr/bin/miracle-gst: autovideosink -> waylandsink fullscreen=true"
+    sudo -n sed -i 's/autovideosink/waylandsink fullscreen=true /g' /usr/bin/miracle-gst \
+        || log "WARNING: could not patch /usr/bin/miracle-gst"
+fi
+
+ENV_ARGS=(
+    "XDG_RUNTIME_DIR=$WL_RUNTIME"
+    "XDG_SESSION_TYPE=$WL_SESSION"
+)
+[ -n "$WL_DISPLAY" ] && ENV_ARGS+=("WAYLAND_DISPLAY=$WL_DISPLAY")
+[ -n "${DISPLAY:-}" ] && ENV_ARGS+=("DISPLAY=$DISPLAY")
+[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && ENV_ARGS+=("DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS")
+[ -n "${PULSE_SERVER:-}" ] && ENV_ARGS+=("PULSE_SERVER=$PULSE_SERVER")
+
+log "Starting miracle-sinkctl..."
+rm -f "$FIFO"
+mkfifo "$FIFO" || die "cannot create $FIFO"
+sudo -n env "${ENV_ARGS[@]}" \
+    script -qefc 'miracle-sinkctl --log-time' /dev/null <"$FIFO" 2>&1 | tee "$SCTL_LOG" &
+SCTL_BG_PID=$!
+exec 3>"$FIFO"
+
+LINK=$(cat "/sys/class/net/$IFACE/ifindex")
+log "Link label: $LINK (ifindex of $IFACE)"
+echo "list" >&3
+sleep 2
+echo "run $LINK" >&3
+if ! wait_for 8 "grep -q 'now running on link' '$SCTL_LOG'"; then
+    log "sinkctl output so far:"
+    sed 's/^/    /' "$SCTL_LOG" | tail -12
+    die "sinkctl did not start the sink on link $LINK"
+fi
+
+echo "set-friendly-name $LINK \"$FRIENDLY_NAME\"" >&3
+
+cat <<EOF
+
+[miracast-sink] READY — the sink is listening.
+  Friendly name : $FRIENDLY_NAME
+  Interface     : $IFACE
+  Internet      : $([ "$KEEPALIVE" = 1 ] && echo 'up (STA+P2P concurrent)' || echo 'paused (will reconnect on exit)')
+  Auto-exit     : $([ "$STAY_OPEN" = 1 ] && echo 'off (--stay)' || echo 'on (returns on disconnect)')
+  Logs          : $WIFID_LOG / $SCTL_LOG
+
+EOF
+
+if [ "$STAY_OPEN" = 1 ]; then
+    wait "$SCTL_BG_PID"
+    log "sinkctl exited."
+else
+    CAST_STARTED=0
+    while kill -0 "$SCTL_BG_PID" 2>/dev/null; do
+        if pgrep -f '[m]iracle-gst' >/dev/null 2>&1; then
+            if [ "$CAST_STARTED" = 0 ]; then
+                CAST_STARTED=1
+                log "Phone connected — streaming fullscreen."
+            fi
+        elif [ "$CAST_STARTED" = 1 ]; then
+            # Confirm player didn't just restart mid-handshake
+            sleep 1
+            if ! pgrep -f '[m]iracle-gst' >/dev/null 2>&1; then
+                log "Cast disconnected — exiting sink."
+                break
+            fi
+        fi
+        sleep 1
+    done
+fi
