@@ -99,8 +99,8 @@ patch_miracle_gst() {
         dec="vah264dec"
     fi
 
-    # Skip rewriting if already patched with our low-latency marker.
-    if grep -q "# miracast-sink-lowlatency:${dec}" "$gst_script" 2>/dev/null; then
+    # Skip rewriting if already patched with our current pipeline marker.
+    if grep -q "# miracast-sink-v2:${dec}" "$gst_script" 2>/dev/null; then
         return 0
     fi
 
@@ -109,7 +109,8 @@ patch_miracle_gst() {
     tmp_gst=$(mktemp)
     cat >"$tmp_gst" <<EOF
 #!/bin/bash
-# miracast-sink-lowlatency:${dec}
+# miracast-sink-v2:${dec}
+exec 2>/tmp/miracast-gst.log
 
 DEBUG='0'
 AUDIO='0'
@@ -129,13 +130,13 @@ while getopts "r:d:as:p:h" optname; do
   esac
 done
 
-RUN="/usr/bin/gst-launch-1.0 -q "
+RUN="/usr/bin/gst-launch-1.0 -v "
 [ "\$DEBUG" != '0' ] && RUN+="--gst-debug=\${DEBUG} "
 
-RUN+="udpsrc port=\${PORT} caps=\"application/x-rtp,media=video\" ! rtpjitterbuffer latency=15 drop-on-latency=true ! rtpmp2tdepay ! tsdemux latency=0 "
+RUN+="udpsrc port=\${PORT} caps=\"application/x-rtp,media=video\" ! rtpjitterbuffer latency=20 ! rtpmp2tdepay ! tsdemux latency=50 "
 [ "\$AUDIO" = '1' ] && RUN+="name=demuxer demuxer. "
 
-RUN+="! queue max-size-buffers=2 max-size-time=0 max-size-bytes=0 leaky=downstream ! h264parse ! ${dec} ! videoconvert ! "
+RUN+="! queue max-size-buffers=0 max-size-time=0 ! h264parse ! ${dec} ! videoconvert ! "
 [ "\$SCALE" = '1' ] && RUN+="videoscale method=1 ! video/x-raw,width=\${WIDTH},height=\${HEIGHT} ! "
 
 if [ -n "\${WAYLAND_DISPLAY:-}" ]; then
@@ -145,9 +146,10 @@ else
 fi
 
 if [ "\$AUDIO" = '1' ]; then
-  RUN+="demuxer. ! queue max-size-buffers=2 max-size-time=0 max-size-bytes=0 leaky=downstream ! aacparse ! avdec_aac ! audioconvert ! audioresample ! autoaudiosink sync=false "
+  RUN+="demuxer. ! queue max-size-buffers=0 max-size-time=0 ! aacparse ! avdec_aac ! audioconvert ! audioresample ! autoaudiosink sync=false "
 fi
 
+echo "running: \$RUN" >&2
 exec \${RUN}
 EOF
     sudo -n install -m 0755 -o root -g root "$tmp_gst" "$gst_script" \
@@ -221,7 +223,7 @@ IFACE="${MIRACAST_IFACE:-$(detect_iface)}"
 log "Using Wi-Fi interface: $IFACE"
 
 # Clear cross-owned leftovers in sticky /tmp before redirecting as current user.
-sudo -n rm -f "$WIFID_LOG" "$SCTL_LOG" /tmp/miracast-keepalive.log "$FIFO"
+sudo -n rm -f "$WIFID_LOG" "$SCTL_LOG" /tmp/miracast-keepalive.log /tmp/miracast-gst.log "$FIFO"
 
 pgrep -x miracle-wifid >/dev/null && die "miracle-wifid already running"
 sudo -n test -S "$CTRL_DIR/$IFACE" && die "stale miracle socket at $CTRL_DIR/$IFACE"

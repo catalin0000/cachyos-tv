@@ -22,12 +22,13 @@ log() { printf '[setup] %s\n' "$*"; }
 # Refresh sudo timestamp up front.
 sudo -v
 
-# 1. Passwordless sudo (needed for miracast-sink when launched from Steam).
-SUDOERS_FILE="/etc/sudoers.d/10-${TARGET_USER}-nopasswd"
+# 1. Passwordless sudo (99- prefix ensures it overrides CachyOS 10-installer).
+SUDOERS_FILE="/etc/sudoers.d/99-${TARGET_USER}-nopasswd"
 TMP_SUDOERS="$(mktemp)"
 trap 'rm -f "$TMP_SUDOERS"' EXIT
 printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$TARGET_USER" >"$TMP_SUDOERS"
 sudo visudo -cf "$TMP_SUDOERS" >/dev/null
+sudo rm -f "/etc/sudoers.d/10-${TARGET_USER}-nopasswd"
 sudo install -m 0440 -o root -g root "$TMP_SUDOERS" "$SUDOERS_FILE"
 log "Configured passwordless sudo ($SUDOERS_FILE)."
 
