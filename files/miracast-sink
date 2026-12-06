@@ -6,20 +6,26 @@
 # Designed to work both from a terminal and as a Non-Steam Game in Steam
 # Gaming Mode (Gamescope / CachyOS Handheld):
 #   - Auto-detects the Wi-Fi interface (override with MIRACAST_IFACE).
-#   - Attempts concurrent STA+P2P internet keep-alive if the Wi-Fi driver
-#     advertises it; otherwise drops Wi-Fi for the duration of the cast and
-#     reconnects automatically on exit.
+#   - Drops Wi-Fi for the duration of the cast by default for fast (~2s)
+#     startup and stable P2P streaming, then reconnects on exit.
+#     (Pass --keepalive to attempt concurrent STA+P2P internet instead.)
+#   - Patches /usr/bin/miracle-gst for low-latency fullscreen playback
+#     (tsdemux latency=0, rtpjitterbuffer latency=15, vah264dec if available,
+#     waylandsink fullscreen=true sync=false).
 #   - Auto-exits once a cast session disconnects (pass --stay to keep listening).
 #
 set -u
 
 STAY_OPEN=0
+TRY_KEEPALIVE="${MIRACAST_KEEPALIVE:-0}"
 for arg in "$@"; do
     case "$arg" in
         --stay) STAY_OPEN=1 ;;
+        --keepalive) TRY_KEEPALIVE=1 ;;
         -h|--help)
-            printf 'Usage: %s [--stay]\n' "$0"
-            printf '  --stay   Keep listening after a phone disconnects (default: exit on disconnect)\n'
+            printf 'Usage: %s [--stay] [--keepalive]\n' "$0"
+            printf '  --stay       Keep listening after a phone disconnects (default: exit on disconnect)\n'
+            printf '  --keepalive  Attempt concurrent STA+P2P internet during cast (slower startup)\n'
             exit 0
             ;;
         *)
@@ -44,11 +50,14 @@ CONN=""
 log() { printf '[miracast-sink] %s\n' "$*"; }
 die() { log "ERROR: $*"; exit 1; }
 
-wait_for() { # wait_for <seconds> <command-string>
-    local n=$1 cond=$2 i
-    for ((i = 0; i < n; i++)); do
+wait_for() { # wait_for <seconds> <command-string> [interval-seconds]
+    local n=$1 cond=$2 interval=${3:-1}
+    local steps
+    steps=$(awk -v s="$n" -v d="$interval" 'BEGIN { printf "%d", (s / d) + 0.5 }')
+    local i
+    for ((i = 0; i < steps; i++)); do
         eval "$cond" 2>/dev/null && return 0
-        sleep 1
+        sleep "$interval"
     done
     return 1
 }
@@ -81,18 +90,84 @@ supports_sta_p2p() {
     '
 }
 
+patch_miracle_gst() {
+    local gst_script=/usr/bin/miracle-gst
+    [ -f "$gst_script" ] || return 0
+
+    local dec="avdec_h264"
+    if command -v gst-inspect-1.0 >/dev/null 2>&1 && gst-inspect-1.0 vah264dec >/dev/null 2>&1; then
+        dec="vah264dec"
+    fi
+
+    # Skip rewriting if already patched with our low-latency marker.
+    if grep -q "# miracast-sink-lowlatency:${dec}" "$gst_script" 2>/dev/null; then
+        return 0
+    fi
+
+    log "Patching $gst_script for low-latency fullscreen playback ($dec)..."
+    local tmp_gst
+    tmp_gst=$(mktemp)
+    cat >"$tmp_gst" <<EOF
+#!/bin/bash
+# miracast-sink-lowlatency:${dec}
+
+DEBUG='0'
+AUDIO='0'
+SCALE='0'
+
+while getopts "r:d:as:p:h" optname; do
+  case "\$optname" in
+    "d") DEBUG=\${OPTARG// /} ;;
+    "r") RESOLUTION=\${OPTARG// /} ;;
+    "a") AUDIO='1' ;;
+    "p") PORT=\${OPTARG// /} ;;
+    "s")
+      SCALE='1'
+      WIDTH=\$(printf '%s' "\${OPTARG// /}" | cut -dx -f1)
+      HEIGHT=\$(printf '%s' "\${OPTARG// /}" | cut -dx -f2)
+      ;;
+  esac
+done
+
+RUN="/usr/bin/gst-launch-1.0 -q "
+[ "\$DEBUG" != '0' ] && RUN+="--gst-debug=\${DEBUG} "
+
+RUN+="udpsrc port=\${PORT} caps=\"application/x-rtp,media=video\" ! rtpjitterbuffer latency=15 drop-on-latency=true ! rtpmp2tdepay ! tsdemux latency=0 "
+[ "\$AUDIO" = '1' ] && RUN+="name=demuxer demuxer. "
+
+RUN+="! queue max-size-buffers=2 max-size-time=0 max-size-bytes=0 leaky=downstream ! h264parse ! ${dec} ! videoconvert ! "
+[ "\$SCALE" = '1' ] && RUN+="videoscale method=1 ! video/x-raw,width=\${WIDTH},height=\${HEIGHT} ! "
+
+if [ -n "\${WAYLAND_DISPLAY:-}" ]; then
+  RUN+="waylandsink fullscreen=true sync=false "
+else
+  RUN+="autovideosink sync=false "
+fi
+
+if [ "\$AUDIO" = '1' ]; then
+  RUN+="demuxer. ! queue max-size-buffers=2 max-size-time=0 max-size-bytes=0 leaky=downstream ! aacparse ! avdec_aac ! audioconvert ! audioresample ! autoaudiosink sync=false "
+fi
+
+exec \${RUN}
+EOF
+    sudo -n install -m 0755 -o root -g root "$tmp_gst" "$gst_script" \
+        || log "WARNING: could not patch $gst_script"
+    rm -f "$tmp_gst"
+}
+
 cleanup() {
     local rc=$?
     trap - EXIT INT TERM
     log "Shutting down sink and restoring network..."
 
-    # 1. Close sinkctl's stdin (EOF asks it to quit), then kill root-owned processes.
+    # 1. Close sinkctl's stdin, then terminate root-owned sinkctl and player.
     exec 3>&- 2>/dev/null
+    sudo -n pkill -f 'gst-launch-1\.0.*rtpmp2tdepay' 2>/dev/null
     sudo -n pkill -f 'miracle[-]sinkctl' 2>/dev/null
     pkill -f 'tee /tmp/miracast[-]sinkctl' 2>/dev/null
-    sleep 1
+    sleep 0.3
 
-    # 2. Release the keep-alive DHCP lease (removes our resolvconf slot).
+    # 2. Release the keep-alive DHCP lease if started.
     if [ "$DHCP_STARTED" = 1 ]; then
         sudo -n dhcpcd -k "$IFACE" >/dev/null 2>&1
     fi
@@ -113,15 +188,15 @@ cleanup() {
     if [ "$FLIPPED" = 1 ]; then
         sudo -n nmcli device set "$IFACE" managed yes >/dev/null 2>&1
         log "Waiting for NetworkManager to reconnect $IFACE..."
-        if ! wait_for 12 "nmcli -t -f DEVICE,STATE device | grep -qx '$IFACE:connected'"; then
+        if ! wait_for 10 "nmcli -t -f DEVICE,STATE device | grep -qx '$IFACE:connected'" 0.5; then
             if [ -n "$CONN" ]; then
                 sudo -n nmcli connection up "$CONN" >/dev/null 2>&1
             else
                 sudo -n nmcli device connect "$IFACE" >/dev/null 2>&1
             fi
-            wait_for 15 "nmcli -t -f DEVICE,STATE device | grep -qx '$IFACE:connected'"
+            wait_for 15 "nmcli -t -f DEVICE,STATE device | grep -qx '$IFACE:connected'" 0.5
         fi
-        wait_for 10 "ip route show | grep -q '^default'"
+        wait_for 10 "ip route show | grep -q '^default'" 0.5
         if internet_ok; then
             log "Internet: RESTORED"
         else
@@ -151,41 +226,36 @@ sudo -n rm -f "$WIFID_LOG" "$SCTL_LOG" /tmp/miracast-keepalive.log "$FIFO"
 pgrep -x miracle-wifid >/dev/null && die "miracle-wifid already running"
 sudo -n test -S "$CTRL_DIR/$IFACE" && die "stale miracle socket at $CTRL_DIR/$IFACE"
 
-# Capture home Wi-Fi credentials BEFORE handover (needed for keep-alive & reconnect).
+# Capture active Wi-Fi connection name BEFORE handover (used to reconnect on exit).
 CONN=$(nmcli -t -f NAME,DEVICE,TYPE connection show --active 2>/dev/null \
     | awk -F: -v d="$IFACE" '$2 == d && $3 == "802-11-wireless" {print $1; exit}')
 
 SSID=""; KEYMGMT=""; PSK=""
-if [ -n "$CONN" ]; then
+if [ "$TRY_KEEPALIVE" = 1 ] && [ -n "$CONN" ]; then
     SSID=$(sudo -n nmcli -s -g 802-11-wireless.ssid connection show "$CONN" 2>/dev/null || true)
     KEYMGMT=$(sudo -n nmcli -s -g 802-11-wireless-security.key-mgmt connection show "$CONN" 2>/dev/null || true)
     PSK=$(sudo -n nmcli -s -g 802-11-wireless-security.psk connection show "$CONN" 2>/dev/null || true)
     log "Saved active Wi-Fi: [$CONN] ssid=[$SSID] key-mgmt=[$KEYMGMT]"
-else
-    log "No active Wi-Fi connection on $IFACE — casting will work offline."
 fi
 
 # ------------------------------------------------- hand the radio to wifid
-log "Flagging $IFACE as unmanaged (NetworkManager service stays running)..."
+log "Handing $IFACE to miracle-wifid..."
 sudo -n nmcli device set "$IFACE" managed no || die "nmcli managed no failed"
 FLIPPED=1
-wait_for 6 "! nmcli -t -f DEVICE,STATE device | grep -qx '$IFACE:connected'" \
+wait_for 4 "! nmcli -t -f DEVICE,STATE device | grep -qx '$IFACE:connected'" 0.2 \
     || log "warning: device still shows connected after handover window"
 
-log "Stopping wpa_supplicant service (miracle-wifid spawns its own instance)..."
 sudo -n systemctl stop wpa_supplicant 2>/dev/null
 
-log "Starting miracle-wifid (log: $WIFID_LOG)..."
 sudo -n miracle-wifid -i "$IFACE" --log-time --log-level info >"$WIFID_LOG" 2>&1 &
 WIFID_PID=$!
-wait_for 8 "sudo -n test -S '$CTRL_DIR/$IFACE'" || die "wifid did not create its control socket (see $WIFID_LOG)"
-log "wifid up (pid $WIFID_PID), control socket ready."
+wait_for 5 "sudo -n test -S '$CTRL_DIR/$IFACE'" 0.1 \
+    || die "wifid did not create its control socket (see $WIFID_LOG)"
+log "wifid ready (pid $WIFID_PID)."
 
-# ------------------------------------------------------- STA keep-alive
-# Attempt STA+P2P concurrency when supported; if unsupported or it fails,
-# continue casting offline and let cleanup() reconnect Wi-Fi on disconnect.
+# ------------------------------------------------------- STA keep-alive (opt-in)
 KEEPALIVE=0
-if [ -n "$SSID" ]; then
+if [ "$TRY_KEEPALIVE" = 1 ] && [ -n "$SSID" ]; then
     if supports_sta_p2p; then
         W() {
             local out
@@ -195,7 +265,7 @@ if [ -n "$SSID" ]; then
         }
         : >/tmp/miracast-keepalive.log
 
-        if wait_for 5 "W status | grep -q wpa_state="; then
+        if wait_for 3 "W status | grep -q wpa_state=" 0.2; then
             N=$(W add_network | tail -1)
             if [[ "$N" =~ ^[0-9]+$ ]]; then
                 W set_network "$N" ssid "\"$SSID\"" >/dev/null
@@ -206,9 +276,11 @@ if [ -n "$SSID" ]; then
                         ;;
                     sae)
                         W set_network "$N" key_mgmt SAE >/dev/null
+                        W set_network "$N" ieee80211w 1 >/dev/null
                         ;;
                     owe)
                         W set_network "$N" key_mgmt OWE >/dev/null
+                        W set_network "$N" ieee80211w 2 >/dev/null
                         ;;
                     ""|*)
                         W set_network "$N" key_mgmt WPA-PSK >/dev/null
@@ -225,11 +297,11 @@ if [ -n "$SSID" ]; then
                 W set_network "$N" priority 10 >/dev/null
                 W enable_network "$N" >/dev/null
 
-                if wait_for 20 "W status | grep -q 'wpa_state=COMPLETED'"; then
+                if wait_for 12 "W status | grep -q 'wpa_state=COMPLETED'" 0.5; then
                     log "STA association to [$SSID]: OK — starting dhcpcd"
                     sudo -n dhcpcd "$IFACE" >/dev/null 2>&1
                     DHCP_STARTED=1
-                    if wait_for 15 "ip route show | grep -q '^default'" && internet_ok; then
+                    if wait_for 10 "ip route show | grep -q '^default'" 0.5 && internet_ok; then
                         KEEPALIVE=1
                         log "Internet during cast: UP (STA+P2P concurrent)"
                     else
@@ -242,14 +314,10 @@ if [ -n "$SSID" ]; then
                     log "WARNING: STA+P2P association failed — continuing offline until exit"
                     W remove_network "$N" >/dev/null
                 fi
-            else
-                log "WARNING: could not allocate network block — continuing offline"
             fi
-        else
-            log "WARNING: supplicant not responding — continuing offline"
         fi
     else
-        log "Wi-Fi chipset ($IFACE) does not advertise STA+P2P concurrency — dropping internet during cast (will reconnect on exit)."
+        log "Wi-Fi chipset ($IFACE) lacks STA+P2P concurrency — continuing offline until exit."
     fi
 fi
 
@@ -259,12 +327,7 @@ WL_RUNTIME="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 WL_SESSION="${XDG_SESSION_TYPE:-wayland}"
 log "Viewer env: WAYLAND_DISPLAY=${WL_DISPLAY:-<none>} DISPLAY=${DISPLAY:-<none>} XDG_RUNTIME_DIR=$WL_RUNTIME"
 
-# Force waylandsink fullscreen under Wayland/Gamescope when autovideosink is present.
-if [ -n "$WL_DISPLAY" ] && grep -q 'autovideosink' /usr/bin/miracle-gst 2>/dev/null; then
-    log "Patching /usr/bin/miracle-gst: autovideosink -> waylandsink fullscreen=true"
-    sudo -n sed -i 's/autovideosink/waylandsink fullscreen=true /g' /usr/bin/miracle-gst \
-        || log "WARNING: could not patch /usr/bin/miracle-gst"
-fi
+patch_miracle_gst
 
 ENV_ARGS=(
     "XDG_RUNTIME_DIR=$WL_RUNTIME"
@@ -285,10 +348,9 @@ exec 3>"$FIFO"
 
 LINK=$(cat "/sys/class/net/$IFACE/ifindex")
 log "Link label: $LINK (ifindex of $IFACE)"
-echo "list" >&3
-sleep 2
+wait_for 5 "grep -q '\\[ADD\\] Link:' '$SCTL_LOG'" 0.1 || true
 echo "run $LINK" >&3
-if ! wait_for 8 "grep -q 'now running on link' '$SCTL_LOG'"; then
+if ! wait_for 6 "grep -q 'now running on link' '$SCTL_LOG'" 0.1; then
     log "sinkctl output so far:"
     sed 's/^/    /' "$SCTL_LOG" | tail -12
     die "sinkctl did not start the sink on link $LINK"
@@ -313,19 +375,29 @@ if [ "$STAY_OPEN" = 1 ]; then
 else
     CAST_STARTED=0
     while kill -0 "$SCTL_BG_PID" 2>/dev/null; do
-        if pgrep -f '[m]iracle-gst' >/dev/null 2>&1; then
-            if [ "$CAST_STARTED" = 0 ]; then
+        if [ "$CAST_STARTED" = 0 ]; then
+            if grep -qE 'now running on peer|NOTICE: SINK connected' "$SCTL_LOG" 2>/dev/null \
+                || pgrep -f 'gst-launch-1\.0.*rtpmp2tdepay' >/dev/null 2>&1; then
                 CAST_STARTED=1
                 log "Phone connected — streaming fullscreen."
             fi
-        elif [ "$CAST_STARTED" = 1 ]; then
-            # Confirm player didn't just restart mid-handshake
-            sleep 1
-            if ! pgrep -f '[m]iracle-gst' >/dev/null 2>&1; then
+        else
+            if grep -qE 'no longer running on peer|\[DISCONNECT\] Peer:' "$SCTL_LOG" 2>/dev/null; then
                 log "Cast disconnected — exiting sink."
                 break
             fi
+            if ! pgrep -f 'gst-launch-1\.0.*rtpmp2tdepay' >/dev/null 2>&1; then
+                # Brief grace check in case gst-launch-1.0 hasn't spawned yet right after peer connect.
+                sleep 1
+                if grep -qE 'no longer running on peer|\[DISCONNECT\] Peer:' "$SCTL_LOG" 2>/dev/null \
+                    || ! pgrep -f 'gst-launch-1\.0.*rtpmp2tdepay' >/dev/null 2>&1; then
+                    if grep -q 'NOTICE: SINK connected' "$SCTL_LOG" 2>/dev/null; then
+                        log "Viewer closed — exiting sink."
+                        break
+                    fi
+                fi
+            fi
         fi
-        sleep 1
+        sleep 0.5
     done
 fi

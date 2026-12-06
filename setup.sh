@@ -50,6 +50,7 @@ PACMAN_PACKAGES=(
     gst-plugins-base
     gst-plugins-bad
     gst-libav
+    gst-plugin-va
     dhcpcd
     iw
     util-linux
