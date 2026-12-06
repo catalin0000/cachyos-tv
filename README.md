@@ -11,7 +11,7 @@ Turn a mini PC running **CachyOS Handheld Edition** into a living-room TV consol
   - Builds and installs `miraclecast-git` from the AUR.
   - Installs `miracast-sink` to `~/Projects/miracast-sink`.
 - **Fast startup & clean Wi-Fi restore:** Drops Wi-Fi for the duration of the cast by default (no 20s STA+P2P stall), then restarts `wpa_supplicant` and reconnects your saved NetworkManager Wi-Fi connection on exit.
-- **Low-latency fullscreen playback:** Patches `/usr/bin/miracle-gst` to use `vah264dec` (when available, falling back to `avdec_h264`), `rtpjitterbuffer latency=20`, `tsdemux latency=50`, and `waylandsink fullscreen=true sync=false`.
+- **Low-latency fullscreen playback:** Patches `/usr/bin/miracle-gst` to drop privileges back to your user via `setpriv` and decode with `vah264dec` (falling back to `avdec_h264`), `rtpjitterbuffer latency=20`, `tsdemux latency=50`, and `glimagesink sync=false` over XWayland in Gaming Mode / Gamescope (or `waylandsink fullscreen=true sync=false` on Plasma Wayland).
 - **Auto-returns to Steam:** Detects when your phone disconnects (or the viewer exits) and shuts down the sink cleanly so focus returns straight to Steam.
 
 ## Installation
@@ -63,7 +63,7 @@ Logs are reset at the start of each run:
 
 - `/tmp/miracast-wifid.log` — `miracle-wifid` P2P daemon log
 - `/tmp/miracast-sinkctl.log` — `miracle-sinkctl` peer/connection state log
-- `/tmp/miracast-gst.log` — GStreamer pipeline command and stderr output
+- `/tmp/miracast-gst.log` — GStreamer pipeline command and stdout/stderr output
 - `/tmp/miracast-keepalive.log` — `wpa_cli` output when `--keepalive` is used
 
 Common checks:
